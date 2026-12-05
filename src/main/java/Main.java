@@ -40,7 +40,8 @@ public class Main {
         System.out.println("   .'//.-\"                `-.  |  .-'                \"-.\\\\`.");
         System.out.println(" .'//______.============-..   \\ | /   ..-============.______\\\\`.");
         System.out.println(".'____________________________\\|/____________________________`.");
-        System.out.println("\n                      BIBLIOTECA\n");
+        System.out.println("\n                      BIBLIOTECA");
+        System.out.println("         Projeto Integrador I-B - ADS / PUC Goiás\n");
     }
 
     private static void mostrarMenu(Connection conexao, Console console) throws SQLException {
@@ -50,6 +51,10 @@ public class Main {
             System.out.println("2 - Listar livros");
             System.out.println("3 - Atualizar título");
             System.out.println("4 - Excluir livro");
+            System.out.println("5 - Registrar empréstimo");
+            System.out.println("6 - Listar empréstimos");
+            System.out.println("7 - Registrar devolução");
+            System.out.println("8 - Cadastrar leitor");
             System.out.println("0 - Sair");
 
             String opcao = console.readLine("Escolha uma opção: ");
@@ -66,6 +71,14 @@ public class Main {
                     atualizarLivro(conexao, console);
                 case "4" ->
                     excluirLivro(conexao, console);
+                case "5" ->
+                    registrarEmprestimo(conexao, console);
+                case "6" ->
+                    listarEmprestimos(conexao);
+                case "7" ->
+                    registrarDevolucao(conexao, console);
+                case "8" ->
+                    cadastrarLeitor(conexao, console);
                 case "0" -> {
                     return;
                 }
@@ -219,5 +232,244 @@ public class Main {
 
         System.out.println("Informe um código válido, como LIV-007 ou 7.");
         return 0;
+    }
+
+    private static void registrarEmprestimo(Connection conexao, Console console)
+            throws SQLException {
+        listarLivros(conexao);
+        int livroId = lerId(console);
+        if (livroId == 0) {
+            return;
+        }
+
+        String tituloLivro;
+        String sqlLivro = """
+            SELECT l.titulo,
+                   EXISTS (SELECT 1 FROM emprestimos e
+                           WHERE e.livro_id = l.id AND e.data_devolucao IS NULL) AS emprestado
+            FROM livros l
+            WHERE l.id = ?
+            """;
+        try (var consulta = conexao.prepareStatement(sqlLivro)) {
+            consulta.setInt(1, livroId);
+            try (var livro = consulta.executeQuery()) {
+                if (!livro.next()) {
+                    System.out.println("Livro não encontrado.");
+                    return;
+                }
+                tituloLivro = livro.getString("titulo");
+                if (livro.getBoolean("emprestado")) {
+                    System.out.printf("O livro \"%s\" já está emprestado.%n", tituloLivro);
+                    return;
+                }
+            }
+        }
+
+        System.out.println("\nLeitores cadastrados");
+        String sqlLeitores = "SELECT id, nome, email FROM usuarios ORDER BY id ASC";
+        try (var consulta = conexao.prepareStatement(sqlLeitores); var leitores = consulta.executeQuery()) {
+            boolean encontrouLeitor = false;
+            System.out.println("ID | Nome | E-mail");
+            while (leitores.next()) {
+                encontrouLeitor = true;
+                System.out.printf("%d | %s | %s%n", leitores.getInt("id"),
+                        leitores.getString("nome"), leitores.getString("email"));
+            }
+            if (!encontrouLeitor) {
+                System.out.println("Nenhum leitor cadastrado. Cadastre um leitor pela opção 8.");
+                return;
+            }
+        }
+
+        String entrada = console.readLine("ID do leitor: ");
+        if (entrada == null) {
+            return;
+        }
+
+        int leitorId;
+        try {
+            leitorId = Integer.parseInt(entrada.trim());
+        } catch (NumberFormatException erro) {
+            System.out.println("Digite o número exibido ao lado do nome do leitor.");
+            return;
+        }
+
+        if (leitorId <= 0) {
+            System.out.println("Informe um ID de leitor positivo.");
+            return;
+        }
+
+        String nomeLeitor;
+        String emailLeitor;
+        try (var consulta = conexao.prepareStatement("SELECT nome, email FROM usuarios WHERE id = ?")) {
+            consulta.setInt(1, leitorId);
+            try (var leitor = consulta.executeQuery()) {
+                if (!leitor.next()) {
+                    System.out.println("Leitor não encontrado.");
+                    return;
+                }
+                nomeLeitor = leitor.getString("nome");
+                emailLeitor = leitor.getString("email");
+            }
+        }
+
+        System.out.println("\n=== Confirmar empréstimo ===");
+        System.out.printf("Livro: %s - %s%n", formatarCodigo(livroId), tituloLivro);
+        System.out.printf("Leitor: %d - %s%n", leitorId, nomeLeitor);
+        System.out.printf("E-mail: %s%n", emailLeitor);
+        String resposta = console.readLine("Confirmar empréstimo? [s/N]: ");
+        if (resposta == null || !resposta.trim().equalsIgnoreCase("s")) {
+            System.out.println("Empréstimo cancelado.");
+            return;
+        }
+
+        String sqlEmprestimo = """
+            INSERT INTO emprestimos (livro_id, usuario_id, data_emprestimo)
+            SELECT l.id, u.id, CURRENT_DATE
+            FROM livros l
+            CROSS JOIN usuarios u
+            WHERE l.id = ? AND u.id = ?
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM emprestimos e
+                  WHERE e.livro_id = l.id AND e.data_devolucao IS NULL
+              )
+            """;
+
+        conexao.setAutoCommit(false);
+        try {
+            // Bloqueia o livro até terminar o registro para evitar empréstimos simultâneos.
+            try (var consulta = conexao.prepareStatement("SELECT id FROM livros WHERE id = ? FOR UPDATE")) {
+                consulta.setInt(1, livroId);
+                try (var livro = consulta.executeQuery()) {
+                    if (!livro.next()) {
+                        conexao.rollback();
+                        System.out.println("Livro não encontrado.");
+                        return;
+                    }
+                }
+            }
+
+            int linhas;
+            try (var comando = conexao.prepareStatement(sqlEmprestimo)) {
+                comando.setInt(1, livroId);
+                comando.setInt(2, leitorId);
+                linhas = comando.executeUpdate();
+            }
+
+            conexao.commit();
+            if (linhas == 1) {
+                System.out.printf("O livro \"%s\" (%s) foi emprestado para %s.%n",
+                        tituloLivro, formatarCodigo(livroId), nomeLeitor);
+            } else {
+                System.out.println("O leitor não existe ou o livro já está emprestado.");
+            }
+        } catch (SQLException erro) {
+            conexao.rollback();
+            System.out.println("Erro ao registrar empréstimo: " + erro.getMessage());
+        } finally {
+            conexao.setAutoCommit(true);
+        }
+    }
+
+    private static void listarEmprestimos(Connection conexao) throws SQLException {
+        String sql = """
+            SELECT e.id, l.titulo, u.nome AS leitor,
+                   e.data_emprestimo, e.data_devolucao
+            FROM emprestimos e
+            JOIN livros l ON l.id = e.livro_id
+            JOIN usuarios u ON u.id = e.usuario_id
+            ORDER BY e.id
+            """;
+
+        try (var consulta = conexao.prepareStatement(sql); var emprestimos = consulta.executeQuery()) {
+            System.out.println("\nID | Livro | Leitor | Empréstimo | Devolução");
+            while (emprestimos.next()) {
+                var devolucao = emprestimos.getDate("data_devolucao");
+                System.out.printf("%d | %s | %s | %s | %s%n",
+                        emprestimos.getInt("id"),
+                        emprestimos.getString("titulo"),
+                        emprestimos.getString("leitor"),
+                        emprestimos.getDate("data_emprestimo"),
+                        devolucao == null ? "Em aberto" : devolucao.toString());
+            }
+        }
+    }
+
+    private static void registrarDevolucao(Connection conexao, Console console)
+            throws SQLException {
+        listarEmprestimos(conexao);
+
+        String entrada = console.readLine("ID do empréstimo a devolver: ");
+        if (entrada == null) {
+            return;
+        }
+
+        int id;
+        try {
+            id = Integer.parseInt(entrada.trim());
+        } catch (NumberFormatException erro) {
+            System.out.println("Digite o número da primeira coluna.");
+            return;
+        }
+
+        if (id <= 0) {
+            System.out.println("Informe um ID positivo.");
+            return;
+        }
+
+        String sql = """
+            UPDATE emprestimos
+            SET data_devolucao = CURRENT_DATE
+            WHERE id = ? AND data_devolucao IS NULL
+            """;
+
+        try (var comando = conexao.prepareStatement(sql)) {
+            comando.setInt(1, id);
+            if (comando.executeUpdate() == 1) {
+                System.out.println("Devolução registrada.");
+            } else {
+                System.out.println("Empréstimo inexistente ou já devolvido.");
+            }
+        }
+    }
+
+    private static void cadastrarLeitor(Connection conexao, Console console)
+            throws SQLException {
+        String nome = console.readLine("Nome do leitor: ");
+        if (nome == null) {
+            return;
+        }
+
+        nome = nome.trim();
+        if (nome.isBlank() || nome.length() > 150) {
+            System.out.println("Informe um nome de 1 a 150 caracteres.");
+            return;
+        }
+
+        String email = console.readLine("E-mail do leitor: ");
+        if (email == null) {
+            return;
+        }
+
+        email = email.trim();
+        if (email.length() > 254 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")) {
+            System.out.println("Informe um e-mail no formato nome@dominio.com.");
+            return;
+        }
+
+        String sql = "INSERT INTO usuarios (nome, email) VALUES (?, ?)";
+        try (var comando = conexao.prepareStatement(sql)) {
+            comando.setString(1, nome);
+            comando.setString(2, email);
+            comando.executeUpdate();
+            System.out.println("Leitor cadastrado.");
+        } catch (SQLException erro) {
+            if (erro.getErrorCode() == 1062) {
+                System.out.println("Já existe um leitor com esse e-mail.");
+                return;
+            }
+            throw erro;
+        }
     }
 }
